@@ -1,0 +1,186 @@
+= OpenTelemetry eBPF Auto-Instrumentation Demo
+:toc:
+:toclevels: 3
+:icons: font
+
+== Overview
+
+This project demonstrates **automatic distributed tracing** using OpenTelemetry's eBPF-based auto-instrumentation. It captures traces from applications *without any code changes*, showcasing context propagation between services.
+
+== Architecture
+
+The diagram below shows two types of data flow:
+
+* **Solid arrows (───▶):** HTTP request flow between services
+* **Dashed arrows (- - ▶):** Trace data flow (OTLP protocol)
+
+[source,text]
+----
+                         HTTP Request Flow
+                         ═════════════════
+
+┌─────────────────┐  HTTP request   ┌─────────────────┐
+│    Frontend     │────────────────▶│     Backend     │
+│  (fake-service) │                 │   (http-echo)   │
+│    :9090        │◀────────────────│     :8080       │
+└─────────────────┘  HTTP response  └─────────────────┘
+         │
+         │ eBPF captures traffic
+         │ (kernel-level interception)
+         ▼
+┌─────────────────┐
+│ Auto-Instrumenter│
+│  (otel/ebpf)    │
+└────────┬────────┘
+         ┊
+         ┊ OTLP/gRPC (trace data)
+         ▼
+┌─────────────────┐
+│  OTel Collector │
+│  :4317 / :4318  │
+└────────┬────────┘
+         ┊
+         ┊ Zipkin format (trace data)
+         ▼
+┌─────────────────┐
+│     Zipkin      │
+│     :9411       │
+└─────────────────┘
+----
+
+== Services
+
+=== Frontend Service
+
+* **Image:** `nicholasjackson/fake-service:v0.26.2`
+* **Port:** `9090`
+* **Purpose:** Acts as the entry point that receives HTTP requests and forwards them to the backend service.
+* **Upstream:** Calls `http://backend:8080`
+
+=== Backend Service
+
+* **Image:** `hashicorp/http-echo`
+* **Port:** `8080` (internal only)
+* **Purpose:** Simple HTTP server that returns a static text response ("Hello from backend").
+
+=== Auto-Instrumenter
+
+* **Image:** `otel/ebpf-instrument:main`
+* **Purpose:** Uses eBPF to automatically instrument applications at the kernel level, capturing HTTP requests and generating OpenTelemetry traces.
+* **Key Configuration:**
+** `OTEL_EBPF_OPEN_PORT: 9090` - Instruments traffic on port 9090
+** `OTEL_EBPF_BPF_CONTEXT_PROPAGATION: all` - Enables context propagation across services
+** `OTEL_EBPF_TRACE_PRINTER: text` - Prints traces to stdout for debugging
+** Requires `pid: 'host'` and `privileged: true` for eBPF access
+
+=== OpenTelemetry Collector
+
+* **Image:** `otel/opentelemetry-collector:0.144.0`
+* **Ports:**
+** `4317` - gRPC OTLP receiver
+** `4318` - HTTP OTLP receiver
+* **Purpose:** Receives traces from the auto-instrumenter, processes them in batches, and exports to Zipkin.
+
+=== Zipkin
+
+* **Image:** `openzipkin/zipkin:3.5`
+* **Port:** `9411`
+* **Purpose:** Distributed tracing backend with a web UI for visualizing traces.
+
+== Usage
+
+=== Start the Stack
+
+[source,bash]
+----
+docker-compose up -d
+----
+
+=== Trigger a Request
+
+Manually call the frontend service to generate a trace:
+
+[source,bash]
+----
+curl http://localhost:9090
+----
+
+This request will:
+
+1. Hit the frontend service
+2. Frontend calls the backend service
+3. eBPF auto-instrumenter captures both requests
+4. Traces are sent to the OTel Collector
+5. Collector exports traces to Zipkin
+
+=== View Traces
+
+Open the Zipkin UI in your browser:
+
+[source,text]
+----
+http://localhost:9411
+----
+
+Click **"Run Query"** to see the captured traces with context propagation between frontend and backend.
+
+=== View Logs
+
+To see the auto-instrumenter trace output:
+
+[source,bash]
+----
+docker-compose logs -f autoinstrumenter
+----
+
+=== Stop the Stack
+
+[source,bash]
+----
+docker-compose down
+----
+
+== Key Concepts Demonstrated
+
+=== eBPF Auto-Instrumentation
+
+The `otel/ebpf-instrument` container uses eBPF (extended Berkeley Packet Filter) to:
+
+* Intercept network syscalls at the kernel level
+* Extract HTTP headers and trace context
+* Generate OpenTelemetry spans without modifying application code
+
+=== Context Propagation
+
+With `OTEL_EBPF_BPF_CONTEXT_PROPAGATION: all`, the auto-instrumenter:
+
+* Extracts trace context (trace ID, span ID) from incoming requests
+* Injects trace context into outgoing requests
+* Enables distributed tracing across service boundaries
+
+This allows you to see a complete trace spanning both frontend and backend services, even though neither application has any tracing code.
+
+== Configuration Files
+
+|===
+| File | Description
+
+| `docker-compose.yaml`
+| Defines all services and their configuration
+
+| `otel-collector-config.yaml`
+| OpenTelemetry Collector configuration (receivers, processors, exporters)
+|===
+
+== Troubleshooting
+
+=== No traces appearing in Zipkin
+
+1. Ensure the auto-instrumenter is running with privileged mode
+2. Check that `OTEL_EBPF_OPEN_PORT` matches the frontend port
+3. View auto-instrumenter logs for errors
+
+=== Connection issues
+
+The `NO_PROXY` and `no_proxy` environment variables are set to prevent Docker's network from routing internal traffic through any proxy.
+
